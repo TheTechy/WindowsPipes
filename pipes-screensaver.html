@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Windows 95 Pipes Screensaver</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { overflow: hidden; background: #000; }
+    canvas { display: block; }
+
+    #ui-overlay {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      font-family: 'Consolas', 'Monaco', monospace;
+      color: #fff;
+    }
+
+    #fps-counter {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      background: rgba(0,0,0,0.6);
+      padding: 8px 12px;
+      border-radius: 4px;
+      font-size: 14px;
+    }
+
+    #controls-hint {
+      position: absolute;
+      bottom: 10px;
+      left: 10px;
+      background: rgba(0,0,0,0.6);
+      padding: 10px 14px;
+      border-radius: 4px;
+      font-size: 12px;
+      line-height: 1.6;
+    }
+
+    #status-display {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(0,0,0,0.6);
+      padding: 8px 12px;
+      border-radius: 4px;
+      font-size: 14px;
+      text-align: right;
+    }
+
+    #pause-overlay {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      background: rgba(0,0,0,0.8);
+      padding: 20px 40px;
+      border-radius: 8px;
+      font-size: 32px;
+      font-weight: bold;
+      display: none;
+    }
+
+    #pause-overlay.visible { display: block; }
+  </style>
+</head>
+<body>
+  <div id="ui-overlay">
+    <div id="fps-counter">FPS: <span id="fps-value">60</span></div>
+    <div id="status-display">
+      Joints: <span id="joint-count">0</span><br>
+      Zoom: <span id="zoom-level">100</span>%<br>
+      Rotation: <span id="rotation-status">OFF</span>
+    </div>
+    <div id="controls-hint">
+      <strong>Controls:</strong><br>
+      Scroll: Zoom In/Out<br>
+      Space: Pause (5s)<br>
+      R: Toggle Camera Rotation
+    </div>
+    <div id="pause-overlay">PAUSED</div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script>
+    // ============================================
+    // TEAPOT GEOMETRY (Utah Teapot)
+    // Simplified teapot using merged meshes
+    // ============================================
+    function createTeapotMesh(size, segments, material) {
+      const group = new THREE.Group();
+
+      // Body - slightly flattened sphere
+      const bodyGeo = new THREE.SphereGeometry(size * 0.5, segments, segments);
+      const body = new THREE.Mesh(bodyGeo, material);
+      body.scale.set(1, 0.8, 1);
+      group.add(body);
+
+      // Lid - small dome on top
+      const lidGeo = new THREE.SphereGeometry(size * 0.3, segments, segments, 0, Math.PI * 2, 0, Math.PI / 2);
+      const lid = new THREE.Mesh(lidGeo, material);
+      lid.position.y = size * 0.35;
+      group.add(lid);
+
+      // Lid knob
+      const knobGeo = new THREE.SphereGeometry(size * 0.08, segments, segments);
+      const knob = new THREE.Mesh(knobGeo, material);
+      knob.position.y = size * 0.55;
+      group.add(knob);
+
+      // Spout - cone shape
+      const spoutGeo = new THREE.CylinderGeometry(size * 0.08, size * 0.15, size * 0.5, segments);
+      const spout = new THREE.Mesh(spoutGeo, material);
+      spout.position.set(size * 0.45, size * 0.1, 0);
+      spout.rotation.z = -Math.PI / 4;
+      group.add(spout);
+
+      // Handle - torus section
+      const handleGeo = new THREE.TorusGeometry(size * 0.25, size * 0.05, segments, segments, Math.PI);
+      const handle = new THREE.Mesh(handleGeo, material);
+      handle.rotation.y = Math.PI / 2;
+      handle.rotation.x = Math.PI / 2;
+      handle.position.set(-size * 0.5, size * 0.05, 0);
+      group.add(handle);
+
+      return group;
+    }
+    // ============================================
+    // CONFIGURATION
+    // ============================================
+    const CONFIG = {
+      gridSize: 16,
+      cellSize: 2,
+      pipeRadius: 0.5,
+      pipeSegments: 8,
+      simultaneousPipes: 3,
+      growthSpeed: 72, // default 8
+      turnProbability: 0.25,
+      teapotInterval: 1000,
+      cameraDistance: 50,
+      minZoom: 10,
+      maxZoom: 100,
+      zoomSpeed: 1,
+      rotationSpeed: 0.1,
+      enableRotation: false,
+      colors: [
+        0xFFFFFF, 0x00FF00, 0x00FFFF, 0xFF0000,
+        0x0000FF, 0xFFFF00, 0xFF00FF, 0xFFA500
+      ],
+      gridFillThreshold: 0.4
+    };
+
+    // ============================================
+    // GLOBAL STATE
+    // ============================================
+    let scene, camera, renderer;
+    let pipes = [];
+    let completedMeshes = []; // Store merged meshes from completed pipes
+    let occupiedCells = new Set();
+    let totalJoints = 0;
+    let isPaused = false;
+    let pauseTimeout = null;
+    let cameraAngle = 0;
+    let currentZoom = CONFIG.cameraDistance;
+    let frameCount = 0;
+    let lastFpsUpdate = performance.now();
+    let currentFps = 60;
+    let meshCount = 0;
+
+    const DIRECTIONS = [
+      new THREE.Vector3(1, 0, 0),
+      new THREE.Vector3(-1, 0, 0),
+      new THREE.Vector3(0, 1, 0),
+      new THREE.Vector3(0, -1, 0),
+      new THREE.Vector3(0, 0, 1),
+      new THREE.Vector3(0, 0, -1)
+    ];
+
+    // ============================================
+    // INITIALIZATION
+    // ============================================
+    function init() {
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x000000);
+
+      camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+      updateCameraPosition();
+
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      document.body.insertBefore(renderer.domElement, document.body.firstChild);
+
+      const ambientLight = new THREE.AmbientLight(0x404040, 0.5);
+      scene.add(ambientLight);
+
+      const directionalLight = new THREE.DirectionalLight(0xffffff, 1);
+      directionalLight.position.set(50, 50, 50);
+      scene.add(directionalLight);
+
+      const directionalLight2 = new THREE.DirectionalLight(0xffffff, 0.5);
+      directionalLight2.position.set(-50, -50, -50);
+      scene.add(directionalLight2);
+
+      for (let i = 0; i < CONFIG.simultaneousPipes; i++) {
+        createNewPipe();
+      }
+
+      window.addEventListener('resize', onWindowResize);
+      window.addEventListener('wheel', onMouseWheel);
+      window.addEventListener('keydown', onKeyDown);
+
+      animate();
+    }
+
+    // ============================================
+    // CAMERA
+    // ============================================
+    function updateCameraPosition() {
+      const centerOffset = (CONFIG.gridSize * CONFIG.cellSize) / 2;
+      if (CONFIG.enableRotation) {
+        camera.position.x = centerOffset + Math.cos(cameraAngle) * currentZoom;
+        camera.position.z = centerOffset + Math.sin(cameraAngle) * currentZoom;
+      } else {
+        camera.position.x = centerOffset + currentZoom * 0.7;
+        camera.position.z = centerOffset + currentZoom * 0.7;
+      }
+      camera.position.y = centerOffset + currentZoom * 0.5;
+      camera.lookAt(centerOffset, centerOffset, centerOffset);
+    }
+
+    // ============================================
+    // PIPE CLASS
+    // ============================================
+    class Pipe {
+      constructor() {
+        this.color = CONFIG.colors[Math.floor(Math.random() * CONFIG.colors.length)];
+        this.material = new THREE.MeshPhongMaterial({ color: this.color, shininess: 100 });
+        this.position = this.findStartPosition();
+        this.direction = DIRECTIONS[Math.floor(Math.random() * DIRECTIONS.length)].clone();
+        this.isGrowing = true;
+        this.growthProgress = 0;
+        this.meshes = [];
+        this.lastWasTurn = false;
+
+        if (this.position) {
+          this.markOccupied(this.position);
+          this.addBallJoint(this.position);
+        } else {
+          this.isGrowing = false;
+        }
+      }
+
+      findStartPosition() {
+        for (let i = 0; i < 100; i++) {
+          const pos = new THREE.Vector3(
+            Math.floor(Math.random() * CONFIG.gridSize),
+            Math.floor(Math.random() * CONFIG.gridSize),
+            Math.floor(Math.random() * CONFIG.gridSize)
+          );
+          if (!this.isOccupied(pos)) return pos;
+        }
+        return null;
+      }
+
+      getCellKey(pos) {
+        return `${Math.round(pos.x)},${Math.round(pos.y)},${Math.round(pos.z)}`;
+      }
+
+      isOccupied(pos) {
+        return occupiedCells.has(this.getCellKey(pos));
+      }
+
+      markOccupied(pos) {
+        occupiedCells.add(this.getCellKey(pos));
+      }
+
+      isInBounds(pos) {
+        return pos.x >= 0 && pos.x < CONFIG.gridSize &&
+               pos.y >= 0 && pos.y < CONFIG.gridSize &&
+               pos.z >= 0 && pos.z < CONFIG.gridSize;
+      }
+
+      getWorldPosition(gridPos) {
+        return new THREE.Vector3(
+          gridPos.x * CONFIG.cellSize + CONFIG.cellSize / 2,
+          gridPos.y * CONFIG.cellSize + CONFIG.cellSize / 2,
+          gridPos.z * CONFIG.cellSize + CONFIG.cellSize / 2
+        );
+      }
+
+      addBallJoint(position) {
+        const sphereGeo = new THREE.SphereGeometry(CONFIG.pipeRadius * 1.2, CONFIG.pipeSegments, CONFIG.pipeSegments);
+        const sphere = new THREE.Mesh(sphereGeo, this.material);
+        sphere.position.copy(this.getWorldPosition(position));
+        scene.add(sphere);
+        this.meshes.push(sphere);
+      }
+
+      addStraightSegment(from, to) {
+        const worldFrom = this.getWorldPosition(from);
+        const worldTo = this.getWorldPosition(to);
+        const midpoint = worldFrom.clone().add(worldTo).multiplyScalar(0.5);
+        const length = worldFrom.distanceTo(worldTo);
+
+        const cylinderGeo = new THREE.CylinderGeometry(CONFIG.pipeRadius, CONFIG.pipeRadius, length, CONFIG.pipeSegments);
+        const cylinder = new THREE.Mesh(cylinderGeo, this.material);
+        cylinder.position.copy(midpoint);
+
+        const direction = worldTo.clone().sub(worldFrom).normalize();
+        const up = new THREE.Vector3(0, 1, 0);
+        const quaternion = new THREE.Quaternion().setFromUnitVectors(up, direction);
+        cylinder.setRotationFromQuaternion(quaternion);
+
+        scene.add(cylinder);
+        this.meshes.push(cylinder);
+      }
+
+      addElbowJoint(position, fromDir, toDir) {
+        totalJoints++;
+        updateJointCounter();
+
+        if (totalJoints % CONFIG.teapotInterval === 0) {
+          this.addTeapot(position);
+          return;
+        }
+
+        // CHK2: Sphere joint at convergence point (APPROVED)
+        // Sphere has same radius as pipe, placed at the grid cell center
+        // where the two pipe directions meet, creating smooth rounded connection
+        const worldPos = this.getWorldPosition(position);
+        const sphereGeo = new THREE.SphereGeometry(CONFIG.pipeRadius, CONFIG.pipeSegments, CONFIG.pipeSegments);
+        const sphere = new THREE.Mesh(sphereGeo, this.material);
+        sphere.position.copy(worldPos);
+        scene.add(sphere);
+        this.meshes.push(sphere);
+      }
+
+      addTeapot(position) {
+        // Utah Teapot - appears every N joints
+        const worldPos = this.getWorldPosition(position);
+        const teapotSize = CONFIG.pipeRadius * 4; // Scale relative to pipe size
+
+        const teapot = createTeapotMesh(teapotSize, 12, this.material);
+        teapot.position.copy(worldPos);
+
+        // Random rotation for variety
+        teapot.rotation.y = Math.random() * Math.PI * 2;
+
+        scene.add(teapot);
+        this.meshes.push(teapot);
+      }
+
+      getValidDirections() {
+        const valid = [];
+        for (const dir of DIRECTIONS) {
+          const nextPos = this.position.clone().add(dir);
+          if (this.isInBounds(nextPos) && !this.isOccupied(nextPos)) {
+            valid.push(dir);
+          }
+        }
+        return valid;
+      }
+
+      update(deltaTime) {
+        if (!this.isGrowing) return;
+
+        this.growthProgress += deltaTime * CONFIG.growthSpeed;
+
+        if (this.growthProgress >= 1) {
+          this.growthProgress = 0;
+
+          const validDirs = this.getValidDirections();
+
+          if (validDirs.length === 0) {
+            this.isGrowing = false;
+            this.addBallJoint(this.position);
+            return;
+          }
+
+          let newDirection;
+          const shouldTurn = Math.random() < CONFIG.turnProbability;
+          const straightValid = validDirs.some(d => d.equals(this.direction));
+          const turnDirs = validDirs.filter(d => !d.equals(this.direction));
+
+          if (shouldTurn && turnDirs.length > 0) {
+            const oldDirection = this.direction.clone();
+            newDirection = turnDirs[Math.floor(Math.random() * turnDirs.length)];
+            this.addElbowJoint(this.position, oldDirection, newDirection);
+            this.lastWasTurn = true;
+          } else if (straightValid) {
+            newDirection = this.direction.clone();
+            this.lastWasTurn = false;
+          } else if (turnDirs.length > 0) {
+            const oldDirection = this.direction.clone();
+            newDirection = turnDirs[Math.floor(Math.random() * turnDirs.length)];
+            this.addElbowJoint(this.position, oldDirection, newDirection);
+            this.lastWasTurn = true;
+          } else {
+            this.isGrowing = false;
+            this.addBallJoint(this.position);
+            return;
+          }
+
+          const oldPosition = this.position.clone();
+          this.direction = newDirection;
+          this.position.add(this.direction);
+          this.markOccupied(this.position);
+          this.addStraightSegment(oldPosition, this.position);
+        }
+      }
+    }
+
+    // ============================================
+    // PIPE MANAGEMENT
+    // ============================================
+    function createNewPipe() {
+      const pipe = new Pipe();
+      pipes.push(pipe);
+      return pipe;
+    }
+
+    function checkAndResetScene() {
+      const totalCells = Math.pow(CONFIG.gridSize, 3);
+      const fillRatio = occupiedCells.size / totalCells;
+      const allStopped = pipes.every(p => !p.isGrowing);
+
+      if (fillRatio > CONFIG.gridFillThreshold || allStopped) {
+        resetScene();
+      }
+    }
+
+    // Merge completed pipe meshes into fewer draw calls
+    function mergePipeMeshes(pipe) {
+      // Group meshes by color for merging
+      const geometriesToMerge = [];
+      const teapots = []; // Keep teapots separate (they're groups)
+
+      for (const mesh of pipe.meshes) {
+        scene.remove(mesh);
+
+        if (mesh.isGroup) {
+          // Teapot - keep as is but track it
+          scene.add(mesh);
+          teapots.push(mesh);
+        } else if (mesh.geometry) {
+          // Clone geometry and apply mesh's world matrix
+          const clonedGeo = mesh.geometry.clone();
+          clonedGeo.applyMatrix4(mesh.matrixWorld);
+          geometriesToMerge.push(clonedGeo);
+          mesh.geometry.dispose();
+        }
+      }
+
+      // Merge all geometries into one
+      if (geometriesToMerge.length > 0) {
+        const mergedGeo = mergeGeometries(geometriesToMerge);
+        if (mergedGeo) {
+          const mergedMesh = new THREE.Mesh(mergedGeo, pipe.material);
+          scene.add(mergedMesh);
+          completedMeshes.push(mergedMesh);
+        }
+
+        // Dispose source geometries
+        geometriesToMerge.forEach(g => g.dispose());
+      }
+
+      // Track teapots in completedMeshes for cleanup
+      teapots.forEach(t => completedMeshes.push(t));
+
+      // Clear pipe's mesh references
+      pipe.meshes = [];
+    }
+
+    // Simple geometry merge function
+    function mergeGeometries(geometries) {
+      if (geometries.length === 0) return null;
+
+      let totalVerts = 0;
+      let totalIndices = 0;
+
+      geometries.forEach(g => {
+        totalVerts += g.attributes.position.count;
+        if (g.index) totalIndices += g.index.count;
+        else totalIndices += g.attributes.position.count;
+      });
+
+      const positions = new Float32Array(totalVerts * 3);
+      const normals = new Float32Array(totalVerts * 3);
+      const indices = [];
+
+      let vertOffset = 0;
+      let indexOffset = 0;
+
+      geometries.forEach(geo => {
+        const pos = geo.attributes.position.array;
+        const norm = geo.attributes.normal ? geo.attributes.normal.array : new Float32Array(pos.length);
+
+        positions.set(pos, vertOffset * 3);
+        normals.set(norm, vertOffset * 3);
+
+        if (geo.index) {
+          for (let i = 0; i < geo.index.count; i++) {
+            indices.push(geo.index.array[i] + vertOffset);
+          }
+        } else {
+          for (let i = 0; i < geo.attributes.position.count; i++) {
+            indices.push(i + vertOffset);
+          }
+        }
+
+        vertOffset += geo.attributes.position.count;
+      });
+
+      const merged = new THREE.BufferGeometry();
+      merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+      merged.setIndex(indices);
+
+      return merged;
+    }
+
+    function resetScene() {
+      // Remove all pipe meshes
+      for (const pipe of pipes) {
+        for (const mesh of pipe.meshes) {
+          scene.remove(mesh);
+          if (mesh.geometry) {
+            mesh.geometry.dispose();
+          } else if (mesh.children) {
+            mesh.children.forEach(child => {
+              if (child.geometry) child.geometry.dispose();
+            });
+          }
+        }
+      }
+
+      // Remove completed merged meshes
+      for (const mesh of completedMeshes) {
+        scene.remove(mesh);
+        if (mesh.geometry) {
+          mesh.geometry.dispose();
+        }
+      }
+
+      pipes = [];
+      completedMeshes = [];
+      occupiedCells.clear();
+      totalJoints = 0;
+      meshCount = 0;
+      updateJointCounter();
+
+      for (let i = 0; i < CONFIG.simultaneousPipes; i++) {
+        createNewPipe();
+      }
+    }
+
+    // ============================================
+    // UI UPDATES
+    // ============================================
+    function updateFps() {
+      document.getElementById('fps-value').textContent = currentFps;
+    }
+
+    function updateJointCounter() {
+      document.getElementById('joint-count').textContent = totalJoints;
+    }
+
+    function updateZoomDisplay() {
+      const zoomPercent = Math.round((CONFIG.cameraDistance / currentZoom) * 100);
+      document.getElementById('zoom-level').textContent = zoomPercent;
+    }
+
+    function updateRotationStatus() {
+      document.getElementById('rotation-status').textContent = CONFIG.enableRotation ? 'ON' : 'OFF';
+    }
+
+    // ============================================
+    // EVENT HANDLERS
+    // ============================================
+    function onWindowResize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    function onMouseWheel(event) {
+      currentZoom += event.deltaY * 0.05 * CONFIG.zoomSpeed;
+      currentZoom = Math.max(CONFIG.minZoom, Math.min(CONFIG.maxZoom, currentZoom));
+      updateCameraPosition();
+      updateZoomDisplay();
+    }
+
+    function onKeyDown(event) {
+      if (event.code === 'Space') {
+        event.preventDefault();
+        if (!isPaused) {
+          isPaused = true;
+          document.getElementById('pause-overlay').classList.add('visible');
+          pauseTimeout = setTimeout(() => {
+            isPaused = false;
+            document.getElementById('pause-overlay').classList.remove('visible');
+          }, 5000);
+        }
+      } else if (event.code === 'KeyR') {
+        CONFIG.enableRotation = !CONFIG.enableRotation;
+        updateRotationStatus();
+      }
+    }
+
+    // ============================================
+    // ANIMATION LOOP
+    // ============================================
+    let lastTime = performance.now();
+
+    function animate() {
+      requestAnimationFrame(animate);
+
+      const currentTime = performance.now();
+      const deltaTime = (currentTime - lastTime) / 1000;
+      lastTime = currentTime;
+
+      frameCount++;
+      if (currentTime - lastFpsUpdate >= 1000) {
+        currentFps = frameCount;
+        frameCount = 0;
+        lastFpsUpdate = currentTime;
+        updateFps();
+      }
+
+      if (!isPaused) {
+        if (CONFIG.enableRotation) {
+          cameraAngle += CONFIG.rotationSpeed * deltaTime;
+          updateCameraPosition();
+        }
+
+        for (const pipe of pipes) {
+          pipe.update(deltaTime);
+        }
+
+        for (let i = 0; i < pipes.length; i++) {
+          if (!pipes[i].isGrowing) {
+            // Merge completed pipe meshes to reduce draw calls
+            mergePipeMeshes(pipes[i]);
+            pipes[i] = new Pipe();
+          }
+        }
+
+        // Update mesh count for monitoring
+        meshCount = scene.children.length;
+
+        checkAndResetScene();
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    // ============================================
+    // START
+    // ============================================
+    init();
+  </script>
+</body>
+</html>
